@@ -1,0 +1,18 @@
+[package]
+name = "tinecell"
+version = "0.1.0"
+edition = "2024"
+description = "Copy-on-write Linux sandboxes with fast fork and reset for agentic RL"
+
+[lib]
+name = "_tinecell"
+crate-type = ["cdylib"]
+
+[dependencies]
+libc = "0.2.192"
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+pyo3-async-runtimes = { version = "0.30.0", features = ["tokio-runtime"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "time", "sync"] }
+
+[profile.release]
+debug = 1

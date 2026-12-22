@@ -1,0 +1,16 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "tinecell"
+version = "0.1.0"
+description = "Copy-on-write Linux sandboxes with fast fork and reset for agentic RL"
+requires-python = ">=3.11"
+
+[project.entry-points.inspect_ai]
+tinecell = "tinecell.inspect"
+
+[tool.maturin]
+python-source = "python"
+module-name = "tinecell._tinecell"

@@ -7,6 +7,27 @@ without an AI model, and shows you which ones to fix.
 It runs on your own machines. The sandbox underneath starts, forks and resets in under a millisecond, and
 [works on its own](#the-sandbox) too.
 
+## Install
+
+On a Linux server, as root, with Linux 6.3 or newer and Python 3.11 or newer:
+
+```bash
+pip install tinecell
+```
+
+```bash
+python -m tinecell
+```
+
+The second command checks that it works on your machine, and says what to change if it doesn't. In a container, or
+on a Mac or Windows PC with Docker:
+
+```bash
+docker run --rm -it --privileged -v tinecell:/var/lib/tinecell python:3.12-slim sh -c "pip install -q tinecell && python -m tinecell"
+```
+
+Forking running programs needs Linux 6.7 or newer.
+
 ## Checking tasks
 
 ```python
@@ -269,9 +290,9 @@ there varied between runs, from 65 to 134 rollouts per second. Docker was not ru
   1.01 ms, a fork 0.22 ms and a reset 0.13 ms. The first sandbox from an image took up to 3.9 ms. Pulling it took 9 s.
 - **Caller size does not matter:** a step takes 1.04 ms from a small process and 0.99 ms from one holding 1 GB.
 
-## Running it
+## Developing it
 
-It needs root on Linux 6.3 or newer with cgroup v2, or 6.7 to fork running programs. On a Mac or any machine with Docker:
+This builds Tinecell and runs its tests on any machine with Docker:
 
 ```bash
 ./run.sh pytest -q

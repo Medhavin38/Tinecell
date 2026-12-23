@@ -161,6 +161,11 @@ impl Orchestrator {
         if unsafe { geteuid() } != 0 {
             return Err(Error::new(ErrorKind::PermissionDenied, "tinecell needs root to create namespaces and cgroups"));
         }
+        let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")?;
+        let mut parts = kernel.split(['.', '-']).map(|n| n.trim().parse::<u32>().unwrap_or(0));
+        if (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) < (6, 3) {
+            return Err(Error::new(ErrorKind::Unsupported, format!("tinecell needs Linux 6.3 or newer, and this is {}", kernel.trim())));
+        }
         fs::create_dir_all(RUN)?;
         sweep_dead_orchestrators()?;
 
@@ -178,8 +183,11 @@ impl Orchestrator {
 
         let cgroup = Path::new(CGROOT).join(&name);
         let controllers = "+cpu +memory +pids";
-        context("enabling cgroup v2 controllers (in a container, move processes out of the root cgroup first, see entrypoint.sh)",
-            fs::write(format!("{CGROOT}/cgroup.subtree_control"), controllers))?;
+        let enable = || fs::write(format!("{CGROOT}/cgroup.subtree_control"), controllers);
+        if enable().is_err_and(|e| e.raw_os_error() == Some(EBUSY)) {
+            context("moving this container's processes out of its root cgroup", empty_root_cgroup())?;
+        }
+        context("enabling cgroup v2 controllers (this needs a real root user, or a container started with --privileged)", enable())?;
         fs::create_dir(&cgroup)?;
         write(cgroup.join("cgroup.subtree_control"), controllers)?;
         write(cgroup.join("memory.max"), limits.total_memory)?;
@@ -306,7 +314,7 @@ impl Orchestrator {
         unsafe {
             let fd = cvt(syscall(SYS_open_tree, AT_FDCWD, src.as_ptr(), OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC))?;
             let fd = OwnedFd::from_raw_fd(fd as i32);
-            context(format!("idmapping {} (needs ext4, xfs, btrfs or tmpfs underneath, not overlayfs)", path.display()),
+            context(format!("idmapping {} (it must be on ext4, xfs, btrfs or tmpfs; in a container, start it with -v tinecell:/var/lib/tinecell)", path.display()),
                 cvt(syscall(SYS_mount_setattr, fd.as_raw_fd(), empty, AT_EMPTY_PATH, &attr, size_of::<mount_attr>())))?;
             cvt(syscall(SYS_move_mount, fd.as_raw_fd(), empty, AT_FDCWD, dst.as_ptr(), MOVE_MOUNT_F_EMPTY_PATH))?;
         }
@@ -720,6 +728,21 @@ fn copy_layer(from: &Path, to: &Path) -> io::Result<()> {
         true => Ok(()),
         false => Err(Error::other(format!("copying a layer: {}", String::from_utf8_lossy(&out.stderr).trim()))),
     }
+}
+
+fn empty_root_cgroup() -> io::Result<()> {
+    let home = Path::new(CGROOT).join("init");
+    fs::create_dir_all(&home)?;
+    for _ in 0..100 {
+        let procs = fs::read_to_string(format!("{CGROOT}/cgroup.procs"))?;
+        if procs.is_empty() {
+            break;
+        }
+        for pid in procs.lines() {
+            let _ = fs::write(home.join("cgroup.procs"), pid);
+        }
+    }
+    Ok(())
 }
 
 pub fn free_memory() -> io::Result<u64> {

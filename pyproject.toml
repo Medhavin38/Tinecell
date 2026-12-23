@@ -7,6 +7,11 @@ name = "tinecell"
 version = "0.1.0"
 description = "Copy-on-write Linux sandboxes with fast fork and reset for agentic RL"
 requires-python = ">=3.11"
+readme = "README.md"
+classifiers = ["Operating System :: POSIX :: Linux", "Programming Language :: Rust"]
+
+[project.urls]
+Repository = "https://github.com/Medhavin38/Tinecell"
 
 [project.entry-points.inspect_ai]
 tinecell = "tinecell.inspect"
@@ -14,3 +19,4 @@ tinecell = "tinecell.inspect"
 [tool.maturin]
 python-source = "python"
 module-name = "tinecell._tinecell"
+strip = true

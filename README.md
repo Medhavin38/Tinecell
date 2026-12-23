@@ -76,9 +76,55 @@ running is still just directories. Later commands join the open namespaces. `res
 everything. A step that times out is killed along with what it started, but processes from earlier
 steps carry on.
 
-`fork()` copies files, not processes: they stay with the parent, and the fork starts with none.
-While processes are running the filesystem can't be swapped under them, so fork pauses them and
-copies what was written since the last fork instead of sharing it.
+### Forking running programs
+
+`fork()` on a live sandbox copies its running programs too: memory, threads, child processes, open
+files, pipes, timers and listening servers. The copy carries on from the same point with the same
+process ids, and from then on the two are separate.
+
+```python
+env = await orch.create(live=True)
+await env.step("python3 agent_session.py >/tmp/log 2>&1 &")
+copies = [await env.fork() for _ in range(10)]
+```
+
+The programs are paused while they are copied. Their memory, and any files written since the last
+fork, are copied rather than shared, so the time and RAM needed grow with both. `reset()` on a copy
+restores its files and stops its programs.
+
+Some things can't be copied faithfully: open network connections, inotify watches, file locks,
+POSIX timers, process handles (pidfds), chroots and programs that install their own seccomp filter.
+Then `fork()` raises an error that names the program and the reason, and the parent carries on.
+`fork(processes=False)` copies only the files. Every copy is compared with the original (memory
+layout, open files, credentials, signals, seccomp) before it is allowed to run.
+
+This needs Linux 6.7 or newer. There is no kernel module, VM or CRIU involved.
+
+### Checking agent tasks
+
+`tinecell.check` tests the tasks that agents are trained and scored on. It runs each one many times in
+forks of the same sandbox and reports:
+
+- **already solved**: the tests pass before anything is changed
+- **broken** or **random**: the official fix always fails, or only sometimes passes
+- **weak tests**: a deliberately altered copy of the official fix still passes, with the diff
+- **cheatable**: the tests pass after a given trick and no fix
+
+```python
+from tinecell.check import Task, check
+
+report = await check(orch, Task("task-1", image, fix=patch, test="pytest -rA", grade=parse, cwd="/repo"))
+```
+
+It needs no AI model. A weak-test report means an altered fix passed, not that the altered fix is wrong,
+so those need a look. Fixes are only altered in Python files.
+
+On 20 randomly picked SWE-bench Verified tasks from Django, SymPy and pytest it did 376 test runs in 6 minutes.
+No task was broken, random or already solved. 10 had an altered fix that passed. For 5 of those a
+real hole was confirmed: 4 by a script that behaves wrongly
+([`bench/prove_swebench.py`](bench/prove_swebench.py)), and 1, `django-15629`, because half of the
+official fix can be left out. The other 5 are unproven, and some are harmless rewordings. Results are in
+[`bench/swebench_check.jsonl`](bench/swebench_check.jsonl), scored with `swebench` 4.1.0 on arm64.
 
 ### What makes it fast
 
@@ -144,17 +190,20 @@ there varied between runs, from 65 to 134 rollouts per second. Docker was not ru
 - **10,000 live sandboxes** forked from one prepared git repo, each having run a step, took 1.0 GB
   (104 KB each) and 12.5 seconds to start. They were idle between steps, with 64 started at a time. Under that
   load fork took 35.2 ms at the median and 257 ms at p99.
-- **Live sandboxes**, median (p99): a step takes 1.11 ms (2.34 ms) with nothing running and
-  0.54 ms (0.93 ms) with a process running, against 0.98 ms (3.39 ms) for a normal one.
-  Fork takes 0.21 ms (11.8 ms) with nothing running, 2.47 ms (3.1 ms) with a process running, and
-  41.8 ms (94.1 ms) with 100 MB written as well. Each one with a process running used about 1 MB.
+- **Live sandboxes**, median (p99): a step takes 1.12 ms (9.2 ms) with nothing running and
+  0.56 ms (21.4 ms) with a process running, against 1.01 ms (11.4 ms) for a normal one. A files-only fork
+  takes 0.21 ms (0.25 ms) with nothing running, 2.47 ms (5.39 ms) with a process running, and
+  48.5 ms (67.1 ms) with 100 MB written as well. Each one with a process running used about 1.1 MB.
+- **Forking running programs**, median (p99): 4.05 ms (13.6 ms) for `sleep`, 7.0 ms (30.1 ms) for Python
+  with 4 threads, 9.6 ms (28.0 ms) for Python with several libraries loaded, and 42.9 ms (100 ms) for
+  Python holding 100 MB. 200 copies of the third, made one after another, took 4.2 seconds and 9 MB each.
 - **Pulled images** run as fast as a plain directory. On `redis:7`, 7 layers, a step takes 1.08 ms against
   1.01 ms, a fork 0.22 ms and a reset 0.13 ms. The first sandbox from an image took up to 3.9 ms. Pulling it took 9 s.
 - **Caller size does not matter:** a step takes 1.04 ms from a small process and 0.99 ms from one holding 1 GB.
 
 ## Running it
 
-It needs root on Linux 6.3 or newer with cgroup v2. On a Mac or any machine with Docker:
+It needs root on Linux 6.3 or newer with cgroup v2, or 6.7 to fork running programs. On a Mac or any machine with Docker:
 
 ```bash
 ./run.sh pytest -q
@@ -171,7 +220,8 @@ With [Inspect AI](https://inspect.aisi.org.uk), use `sandbox=("tinecell", "pytho
 
 ## Limits
 
-- **Forks copy files, not running processes.** Copying memory would need CRIU or Firecracker.
+- **Forks copy memory instead of sharing it.** Ten forks of a 1 GB program need 10 GB more RAM. Programs
+  with open network connections can't be forked, and GPU programs have not been tried.
 - In a live sandbox, redirect a background process's output to a file. Otherwise it keeps writing to
   the finished step's output, which uses memory and can't be read.
 - Everything a sandbox writes is held in RAM and counts against its memory limit.

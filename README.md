@@ -321,3 +321,12 @@ With [Inspect AI](https://inspect.aisi.org.uk), use `sandbox=("tinecell", "pytho
   delete `/var/lib/tinecell` while nothing is running to reclaim the space.
 - No terminal (pty), so interactive programs such as `vim` or `tmux` will not work.
 - The tests run on x86_64 and arm64. The speed numbers are all from arm64.
+
+## Licence
+
+[FSL-1.1-ALv2](LICENSE.md). You can use, change and share Tinecell, at work too, but not sell a product or service that
+competes with it. Each version becomes Apache 2.0 two years after its release.
+
+`bench/copilot_minute.json.gz` is an extract of Microsoft's
+[GitHub Copilot Coding Agent Traces](https://github.com/Azure/AzurePublicDataset/blob/master/GitHubCopilotCodingAgentDataset2026.md)
+and stays under their CC-BY licence.

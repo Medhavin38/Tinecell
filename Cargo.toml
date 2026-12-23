@@ -2,6 +2,7 @@
 name = "tinecell"
 version = "0.1.0"
 edition = "2024"
+license = "FSL-1.1-ALv2"
 description = "Copy-on-write Linux sandboxes with fast fork and reset for agentic RL"
 
 [lib]

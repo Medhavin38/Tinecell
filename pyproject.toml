@@ -8,6 +8,8 @@ version = "0.1.0"
 description = "Copy-on-write Linux sandboxes with fast fork and reset for agentic RL"
 requires-python = ">=3.11"
 readme = "README.md"
+license = "FSL-1.1-ALv2"
+license-files = ["LICENSE.md"]
 classifiers = ["Operating System :: POSIX :: Linux", "Programming Language :: Rust"]
 
 [project.urls]

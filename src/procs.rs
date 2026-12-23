@@ -42,6 +42,7 @@ struct Thread {
     t: Tracee,
     tid: pid_t,
     saved: Option<ThreadState>,
+    pending: u64,
     altstack: Vec<u8>,
     tid_address: u64,
     robust: (u64, u64),
@@ -94,6 +95,10 @@ pub fn status_of(pid: pid_t) -> io::Result<HashMap<String, String>> {
     let text = fs::read(format!("/proc/{pid}/status"))?;
     let text = String::from_utf8_lossy(&text);
     Ok(text.lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.into(), v.trim().into())).collect())
+}
+
+fn signals(status: &HashMap<String, String>, key: &str) -> u64 {
+    status.get(key).and_then(|v| u64::from_str_radix(v, 16).ok()).unwrap_or(0)
 }
 
 pub fn last<T: std::str::FromStr + Default>(s: Option<&String>) -> T {
@@ -410,6 +415,7 @@ impl Proc {
                 t,
                 tid: last(status.get("NSpid")),
                 saved: None,
+                pending: 0,
                 altstack: vec![],
                 tid_address: 0,
                 robust: (0, 0),
@@ -498,6 +504,10 @@ impl Proc {
         self.brk = results[results.len() - 3];
         script.unmap(&self.threads[0].t, 1 << 20)?;
         self.mem = Some(mem);
+        self.status = status_of(self.host)?;
+        for th in &mut self.threads {
+            th.pending = signals(&status_of(th.t.tid)?, "SigPnd");
+        }
         Ok(())
     }
 
@@ -664,8 +674,12 @@ impl Proc {
         }
         let mut s = Script::new(s.base);
         for (which, it) in self.itimers.iter().enumerate() {
-            if it[16..].iter().any(|&b| b != 0) {
-                let at = s.data(it);
+            if it.iter().any(|&b| b != 0) {
+                let mut it = it.clone();
+                if it[16..].iter().all(|&b| b == 0) {
+                    it[24] = 1;
+                }
+                let at = s.data(&it);
                 s.call("setting timers", SYS_setitimer, [which as u64, at, 0]);
             }
         }
@@ -674,10 +688,12 @@ impl Proc {
         for (t, th) in threads.iter().zip(&self.threads) {
             t.settle()?;
             t.load(&th.saved.clone().unwrap().restarted())?;
-            let pending = |p: &Proc, k: &str| p.status.get(k).and_then(|v| u64::from_str_radix(v, 16).ok()).unwrap_or(0);
-            if t.tid == host {
-                let signals = pending(self, "SigPnd") | pending(self, "ShdPnd");
-                for sig in (1..=64).filter(|s| signals >> (s - 1) & 1 == 1) {
+            let whole = if t.tid == host { signals(&self.status, "ShdPnd") } else { 0 };
+            for sig in 1..=64 {
+                if th.pending >> (sig - 1) & 1 == 1 {
+                    cvt(unsafe { syscall(SYS_tgkill, host, t.tid, sig) })?;
+                }
+                if whole >> (sig - 1) & 1 == 1 {
                     cvt(unsafe { kill(host, sig) })?;
                 }
             }

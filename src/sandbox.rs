@@ -71,7 +71,18 @@ enum Trash {
 
 struct Holder {
     process: Process,
+    dying: Arc<AtomicBool>,
     _netns: PooledNetns,
+}
+
+impl Holder {
+    fn new(process: Process, netns: PooledNetns) -> Self {
+        Self { process, dying: Arc::default(), _netns: netns }
+    }
+
+    fn is_usable(&self) -> bool {
+        !self.dying.load(Relaxed) && self.process.is_running()
+    }
 }
 
 struct State {
@@ -420,16 +431,25 @@ type Spawned = io::Result<(Running, OwnedFd, OwnedFd, u64)>;
 
 struct Joining {
     done: Option<oneshot::Receiver<Spawned>>,
-    cgroup: PathBuf,
+    init: Option<(OwnedFd, Arc<AtomicBool>)>,
+}
+
+impl Joining {
+    fn unblock(&self) {
+        if let Some((init, dying)) = &self.init {
+            dying.store(true, Relaxed);
+            spawn::kill_pidfd(init);
+        }
+    }
 }
 
 impl Drop for Joining {
     fn drop(&mut self) {
         if let Some(mut done) = self.done.take() {
-            let cgroup = std::mem::take(&mut self.cgroup);
+            let left = Joining { done: None, init: self.init.take() };
             tokio::spawn(async move {
                 if tokio::time::timeout(Duration::from_secs(1), &mut done).await.is_err() {
-                    let _ = fs::write(cgroup.join("cgroup.kill"), "1");
+                    left.unblock();
                 }
             });
         }
@@ -468,7 +488,7 @@ impl State {
     fn settle(&mut self, cgroup: &Path) {
         if let Some(h) = &self.holder {
             let alone = fs::read_to_string(cgroup.join("pids.current")).is_ok_and(|n| n.trim() == "1");
-            if alone || !h.process.is_running() {
+            if alone || !h.is_usable() {
                 self.holder = None;
             }
         }
@@ -492,6 +512,7 @@ impl Sandbox {
         let (max_output, timeout, live) = (s.max_output, s.timeout, self.live);
         let remaining = move || timeout.map_or(Duration::MAX, |t| t.saturating_sub(start.elapsed()));
 
+        let init = state.holder.as_ref().map(|h| h.process.pidfd.try_clone().map(|fd| (fd, h.dying.clone()))).transpose()?;
         let work = move || -> Spawned {
             if orch.closed.load(Relaxed) {
                 return Err(Error::other("orchestrator is closed"));
@@ -516,7 +537,7 @@ impl Sandbox {
             let cgroup: OwnedFd = File::options().read(true).custom_flags(O_DIRECTORY).open(&cgroup_path)?.into();
             let ooms = oom_kills(&cgroup_path);
             let (cwd, cmd) = (cstr(s.cwd.unwrap_or_else(|| image.workdir.clone()))?, cstr(s.cmd)?);
-            if state.holder.as_ref().is_some_and(|h| !h.process.is_running()) {
+            if state.holder.as_ref().is_some_and(|h| !h.is_usable()) {
                 state.holder = None;
             }
             let mut netns = None;
@@ -547,7 +568,7 @@ impl Sandbox {
             (command.stdin, command.stdout, command.stderr) = (stdin.as_ref(), Some(&stdout), Some(&stderr));
             let process = spawn::spawn(&command)?;
             if let Some(process) = holder {
-                state.holder = Some(Holder { process, _netns: netns.take().unwrap() });
+                state.holder = Some(Holder::new(process, netns.take().unwrap()));
             }
             Ok((Running { process, _netns: netns, state }, stdout, stderr, ooms))
         };
@@ -556,14 +577,13 @@ impl Sandbox {
         let spawned = if live {
             let (tx, rx) = oneshot::channel();
             std::thread::Builder::new().name("tinecell-join".into()).spawn(move || drop(tx.send(work())))?;
-            let mut joining = Joining { done: Some(rx), cgroup: self.cgroup.0.clone() };
-            let rx = joining.done.as_mut().unwrap();
-            let result = match tokio::time::timeout(remaining(), &mut *rx).await {
+            let mut joining = Joining { done: Some(rx), init };
+            let result = match tokio::time::timeout(remaining(), joining.done.as_mut().unwrap()).await {
                 Ok(r) => r,
                 Err(_) => {
                     timed_out = true;
-                    let _ = fs::write(self.cgroup.0.join("cgroup.kill"), "1");
-                    rx.await
+                    joining.unblock();
+                    joining.done.as_mut().unwrap().await
                 }
             };
             joining.done = None;
@@ -619,7 +639,7 @@ impl Sandbox {
             netns: netns.0.as_ref().unwrap(),
             filter: &self.orch.filter,
         })?;
-        Ok(Holder { process, _netns: netns })
+        Ok(Holder::new(process, netns))
     }
 
     pub async fn fork(&self, processes: bool) -> io::Result<Sandbox> {

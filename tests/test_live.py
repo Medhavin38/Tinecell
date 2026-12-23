@@ -210,6 +210,26 @@ while time.time() < end:
     run(go())
 
 
+def test_works_again_after_a_blocked_command_is_cleared(orch):
+    stop = b"import os, signal\nwhile True:\n  for p in os.listdir('/proc'):\n    if p.isdigit() and int(p) not in (1, os.getpid()):\n      try: os.kill(int(p), signal.SIGSTOP)\n      except OSError: pass"
+
+    async def one():
+        env = await orch.create(live=True)
+        for _ in range(6):
+            await env.step("cat > /a.py", stdin=stop)
+            await env.step("setsid python3 /a.py >/dev/null 2>&1 &", timeout=2)
+            await asyncio.sleep(0.1)
+            for _ in range(3):
+                await env.step("true", timeout=0.2)
+            await env.reset()
+            assert (await env.step("echo ok", timeout=5)).stdout == "ok\n"
+
+    async def go():
+        await asyncio.gather(*(one() for _ in range(4)))
+
+    run(go())
+
+
 @pytest.mark.parametrize("attack", [
     "import os, signal\nwhile True:\n  for p in os.listdir('/proc'):\n    if p.isdigit() and int(p) not in (1, os.getpid()):\n      try: os.kill(int(p), signal.SIGSTOP)\n      except OSError: pass",
     "import os\nfor _ in range(5): os.fork()\nwhile True: pass",

@@ -36,8 +36,8 @@ impl Process {
             if !self.is_init {
                 kill(-self.pid, SIGKILL);
             }
-            syscall(SYS_pidfd_send_signal, self.pidfd.as_raw_fd(), SIGKILL, null::<siginfo_t>(), 0);
         }
+        kill_pidfd(&self.pidfd);
     }
 
     pub fn is_running(&self) -> bool {
@@ -88,6 +88,10 @@ struct Ctx {
 }
 
 const NEW_NAMESPACES: c_int = CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP;
+
+pub fn kill_pidfd(pidfd: &OwnedFd) {
+    unsafe { syscall(SYS_pidfd_send_signal, pidfd.as_raw_fd(), SIGKILL, null::<siginfo_t>(), 0) };
+}
 
 pub fn spawn(c: &Command) -> io::Result<Process> {
     let (sh, dash_c, cmd) = (c"/bin/sh".as_ptr(), c"-c".as_ptr(), c.cmd.map_or(null(), CStr::as_ptr));

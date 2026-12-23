@@ -105,6 +105,19 @@ def test_signals_timers_and_shared_memory(big):
     )
 
 
+def test_fast_timers_never_stop_in_the_copy(big):
+    async def main():
+        parent = await start(
+            big,
+            "import signal\nn = 0\ndef tick(*_):\n    global n; n += 1\nsignal.signal(signal.SIGALRM, tick); signal.setitimer(signal.ITIMER_REAL, 0.0005, 0.0005)\n"
+            "open('/tmp/ready', 'w').close()\nwhile True:\n    say(n); time.sleep(0.005)",
+        )
+        look = "a=$(cat /tmp/o); sleep 0.15; [ $(cat /tmp/o) -gt $a ] && echo ticking"
+        return [(await (await parent.fork()).step(look)).stdout for _ in range(40)]
+
+    assert run(main()) == ["ticking\n"] * 40
+
+
 def test_server_keeps_serving(big):
     code = (
         "import asyncio\nn = 0\nasync def h(r, w):\n    global n; n += 1; w.write(str(n).encode()); await w.drain(); w.close()\n"

@@ -23,7 +23,7 @@ def test_timeout_kills_background_processes_too(orch):
     start, secs = time.monotonic(), 10**6 + os.getpid()
     r = sh(orch, f"echo hi; (setsid sleep {secs} &) ; sleep {secs}", timeout=0.5)
     assert r.timed_out and r.stdout == "hi\n" and time.monotonic() - start < 3
-    assert f"sleep\0{secs}".encode() not in b"".join(open(f"/proc/{p}/cmdline", "rb").read() for p in os.listdir("/proc") if p.isdigit() and os.path.exists(f"/proc/{p}/cmdline"))
+    assert subprocess.run(["grep", "-lsz", str(secs), *glob.glob("/proc/[0-9]*/cmdline")], capture_output=True, text=True).stdout.split() == []
 
 
 def test_background_process_does_not_outlive_step(orch):

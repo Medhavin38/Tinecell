@@ -27,6 +27,14 @@ def procs(marker):
     return found
 
 
+async def started(marker):
+    for _ in range(100):
+        if procs(marker):
+            return True
+        await asyncio.sleep(0.02)
+    return False
+
+
 async def gone(marker):
     for _ in range(100):
         if not procs(marker):
@@ -83,12 +91,12 @@ def test_reset_and_drop_kill_processes(orch):
     async def go():
         env, m = await orch.create(live=True), marker()
         await env.step(f"touch /x; setsid sleep {m} &")
-        assert procs(m)
+        assert await started(m)
         await env.reset()
         assert not procs(m)
         assert (await env.step("ls /x")).exit_code != 0
         await env.step(f"sleep {m} &")
-        assert procs(m)
+        assert await started(m)
         del env
         assert await gone(m)
 

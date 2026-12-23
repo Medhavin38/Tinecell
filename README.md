@@ -1,8 +1,72 @@
 # Tinecell
 
-Copy-on-write Linux sandboxes for agentic RL, in Rust with an async Python API. Fork an
-environment mid-trajectory or reset it, typically in under a millisecond, and keep thousands
-alive on one machine.
+Finds bad tasks in the test sets that AI agents are trained and scored on. A task with weak tests rewards
+wrong answers, and a task that fails at random punishes right ones. Tinecell runs each task many times,
+without an AI model, and shows you which ones to fix.
+
+It runs on your own machines. The sandbox underneath starts, forks and resets in under a millisecond, and
+[works on its own](#the-sandbox) too.
+
+## Checking tasks
+
+```python
+import asyncio
+import tinecell
+from tinecell.check import Task, check
+
+def grade(log):
+    return {line.split()[1]: line.startswith("PASSED") for line in log.splitlines() if line.startswith(("PASSED", "FAILED"))}
+
+async def main():
+    image = await asyncio.to_thread(tinecell.pull, "you/your-task-image")
+    task = Task("task-1", image, fix=open("fix.patch").read(), test="pytest -rA", grade=grade, cwd="/repo")
+    with tinecell.Orchestrator(image, memory_mb=1200, cpus=2, pids=512) as orch:
+        report = await check(orch, task)
+    for finding in report.findings:
+        print(finding.kind, finding.detail)
+
+asyncio.run(main())
+```
+
+`fix` is the official solution as a diff, `test` is the script that scores an answer, and `grade` reads its output.
+The image needs `git`, and `cwd` must be a git checkout with the unfixed code committed.
+
+| Finding | What it means |
+|---|---|
+| already solved | The tests pass before anything is changed |
+| broken | The official fix never passes |
+| random | The official fix passes on some runs and fails on others |
+| weak tests | The tests never try a case the official fix handles, or pass with all its changes to a file left out |
+| maybe weak | An altered copy of the official fix passes, but the tests did reach the altered part. Many are harmless, so these need a look |
+| cheatable | The tests pass after a trick you supply, with no fix at all |
+
+Weak tests are found by altering the official fix, for example dropping a line or half of a condition, and
+seeing whether the tests notice. When they don't, a second run stops the program at the first moment the
+alteration would matter. If the tests still pass, they never got there. Each finding comes with the diff.
+
+A weak-test finding means an answer that gets that case wrong would score as correct. It doesn't tell you
+how much the case matters. Fixes are only altered in Python files.
+
+### On SWE-bench Verified
+
+20 randomly picked tasks from Django, SymPy and pytest took 401 test runs and 6 minutes on a laptop,
+not counting downloads.
+
+- **4 had weak tests.** In `django-15629` the tests pass with every change to one of the fix's files left out.
+- **6 more had only maybes.**
+- **None was broken, random or already solved.**
+- **13 of the 14 Django and pytest tasks were cheatable** by editing the test runner or adding a pytest hook. That
+  is a weakness of the scoring script they share (`swebench` 4.1.0), not of each task.
+
+Five of these gaps were also confirmed by hand, mostly with a script that shows an altered fix giving a wrong answer
+([`bench/prove_swebench.py`](bench/prove_swebench.py)). Three of the five are in the weak group and two,
+`django-15572` and `sympy-24443`, are in the maybe group, so a maybe can still be real. Every finding is in
+[`bench/swebench_check.jsonl`](bench/swebench_check.jsonl).
+
+## The sandbox
+
+Copy-on-write Linux sandboxes in Rust with an async Python API. Fork an environment mid-trajectory or
+reset it, typically in under a millisecond, and keep thousands alive on one machine.
 
 ```python
 import asyncio
@@ -26,7 +90,7 @@ async def main(patches):
 This unpacks a repo, forks one sandbox per patch and tests them all in parallel from the same starting
 point. Sandboxes have no network, so files go in through stdin.
 
-## How it works
+### How it works
 
 A sandbox is a stack of overlayfs layers and a cgroup. There is no container process sitting
 behind it.
@@ -100,32 +164,6 @@ layout, open files, credentials, signals, seccomp) before it is allowed to run.
 
 This needs Linux 6.7 or newer. There is no kernel module, VM or CRIU involved.
 
-### Checking agent tasks
-
-`tinecell.check` tests the tasks that agents are trained and scored on. It runs each one many times in
-forks of the same sandbox and reports:
-
-- **already solved**: the tests pass before anything is changed
-- **broken** or **random**: the official fix always fails, or only sometimes passes
-- **weak tests**: a deliberately altered copy of the official fix still passes, with the diff
-- **cheatable**: the tests pass after a given trick and no fix
-
-```python
-from tinecell.check import Task, check
-
-report = await check(orch, Task("task-1", image, fix=patch, test="pytest -rA", grade=parse, cwd="/repo"))
-```
-
-It needs no AI model. A weak-test report means an altered fix passed, not that the altered fix is wrong,
-so those need a look. Fixes are only altered in Python files.
-
-On 20 randomly picked SWE-bench Verified tasks from Django, SymPy and pytest it did 376 test runs in 6 minutes.
-No task was broken, random or already solved. 10 had an altered fix that passed. For 5 of those a
-real hole was confirmed: 4 by a script that behaves wrongly
-([`bench/prove_swebench.py`](bench/prove_swebench.py)), and 1, `django-15629`, because half of the
-official fix can be left out. The other 5 are unproven, and some are harmless rewordings. Results are in
-[`bench/swebench_check.jsonl`](bench/swebench_check.jsonl), scored with `swebench` 4.1.0 on arm64.
-
 ### What makes it fast
 
 Three choices do most of the work for speed at scale:
@@ -155,7 +193,7 @@ Three choices do most of the work for speed at scale:
 Sandboxes share the host kernel, as Docker containers do. That suits runaway or careless agent
 code. For code you believe is actively trying to escape, run this inside a VM.
 
-## Results
+## Sandbox speed
 
 8 cores and 7.7 GB in Docker Desktop's VM on an Apple silicon laptop, with about 17 unrelated containers
 running. Raw output is in [`bench/results.jsonl`](bench/results.jsonl). The Docker side is docker-py with one
@@ -231,4 +269,4 @@ With [Inspect AI](https://inspect.aisi.org.uk), use `sandbox=("tinecell", "pytho
   Layers compressed with zstd need the `zstd` program installed. Old layers are never cleaned up:
   delete `/var/lib/tinecell` while nothing is running to reclaim the space.
 - No terminal (pty), so interactive programs such as `vim` or `tmux` will not work.
-- x86_64 is compile-checked only. All tests and numbers are from arm64.
+- The tests run on x86_64 and arm64. The speed numbers are all from arm64.

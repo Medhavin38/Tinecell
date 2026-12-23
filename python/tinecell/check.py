@@ -60,19 +60,31 @@ def _shape(tree):
     return ast.dump(tree)
 
 
-def _edits(node):
-    if isinstance(node, (ast.Assign, ast.AugAssign, ast.Expr, ast.Raise, ast.Return, ast.If, ast.For, ast.With, ast.Try)):
-        yield "without", ast.Pass()
+STOP = "__import__('os')._exit(99)"
+
+
+def _tripwire(expr, other, same):
+    call = ast.parse(f"(lambda a, b: a if {same} else {STOP})(0, 0)", mode="eval").body
+    call.args = [expr, other]
+    return call
+
+
+def _edits(node, conditions):
+    if isinstance(node, (ast.Assign, ast.AugAssign, ast.Expr, ast.Raise, ast.Return, ast.For, ast.With, ast.Try)):
+        yield "without", ast.Pass(), ast.parse(STOP).body[0]
     if isinstance(node, (ast.If, ast.IfExp, ast.While)):
-        for value in (True, False):
-            changed = copy.deepcopy(node)
-            changed.test = ast.copy_location(ast.Constant(value), node.test)
-            yield f"condition always {value} in", changed
+        for value in (False,) if isinstance(node, ast.While) else (True, False):
+            changed, wired = copy.deepcopy(node), copy.deepcopy(node)
+            changed.test = ast.Constant(value)
+            wired.test = _tripwire(node.test, changed.test, "bool(a) == bool(b)")
+            yield f"condition always {value} in", changed, wired
     if isinstance(node, ast.BoolOp):
+        same = "bool(a) == bool(b)" if id(node) in conditions else "a is b or a == b"
         for i, part in enumerate(node.values):
             changed = copy.deepcopy(node)
             del changed.values[i]
-            yield f"ignoring {ast.unparse(part)!r} in", changed.values[0] if len(changed.values) == 1 else changed
+            changed = changed.values[0] if len(changed.values) == 1 else changed
+            yield f"ignoring {ast.unparse(part)!r} in", changed, _tripwire(node, changed, same)
 
 
 def weaken(before, after):
@@ -91,22 +103,27 @@ def weaken(before, after):
         for _, a, b, c, d in blocks:
             text = "".join(new[:c] + old[a:b] + new[d:])
             if fresh(text):
-                yield f"without the change at line {c + 1}", text
+                yield f"without the change at line {c + 1}", text, None
     added = {n for _, _, _, c, d in blocks for n in range(c + 1, d + 1)}
     raw = [line.encode() for line in new]
     starts = [sum(map(len, raw[:i])) for i in range(len(raw))]
-    data = after.encode()
-    for node in ast.walk(ast.parse(after)):
+    data, tree = after.encode(), ast.parse(after)
+    conditions = {id(n.test) for n in ast.walk(tree) if isinstance(n, (ast.If, ast.IfExp, ast.While))}
+    for node in ast.walk(tree):
         if getattr(node, "lineno", None) not in added or node.end_lineno not in added:
             continue
         a, b = starts[node.lineno - 1] + node.col_offset, starts[node.end_lineno - 1] + node.end_col_offset
-        source = data[a:b].decode()
-        for what, edit in _edits(node):
+
+        def put(edit):
             body = ast.unparse(edit)
             body = f"({body})" if isinstance(edit, ast.expr) else body.replace("\n", "\n" + " " * node.col_offset)
-            text = (data[:a] + body.encode() + data[b:]).decode()
+            return (data[:a] + body.encode() + data[b:]).decode()
+
+        source = data[a:b].decode()
+        for what, edit, wired in _edits(node, conditions):
+            text = put(edit)
             if fresh(text):
-                yield f"{what} line {node.lineno}: {source.splitlines()[0][:100]}", text
+                yield f"{what} line {node.lineno}: {source.splitlines()[0][:100]}", text, put(wired)
 
 
 async def check(orch, task, repeats=10, max_variants=12, at_once=4):
@@ -154,18 +171,25 @@ async def check(orch, task, repeats=10, max_variants=12, at_once=4):
         findings.append(Finding(kind, f"the official fix failed {len(failed)} of {repeats} runs: {', '.join(names[:5])}", failed[0].log))
     variants = []
     if solved and not untouched.solved:
-        for path in (await sh(fixed, "git diff --name-only --diff-filter=M")).split():
-            if Path(path).suffix == ".py":
-                before, after = await sh(base, f"cat {shlex.quote(path)}"), await sh(fixed, f"cat {shlex.quote(path)}")
-                variants += [(path, what, text) for what, text in weaken(before, after)]
+        paths = [p for p in (await sh(fixed, "git diff --name-only --diff-filter=M")).split() if Path(p).suffix == ".py"]
+        for path in paths:
+            before, after = await sh(base, f"cat {shlex.quote(path)}"), await sh(fixed, f"cat {shlex.quote(path)}")
+            smaller = list(weaken(before, after))
+            if len(paths) > 1 and smaller:
+                variants.append((path, "without any of the changes", before, None))
+            variants += [(path, *v) for v in smaller]
         variants = variants[:max_variants]
 
-        async def survives(path, what, text):
+        async def survives(path, what, text, wired):
             box = await changed(fixed, {path: text})
             first = await test(box)
-            if first.solved and (await test(box)).solved:
-                diff = await sh(box, "git diff")
-                return Finding("weak tests", f"still passes {what} ({path})", diff)
+            if not first.solved or not (await test(box)).solved:
+                return None
+            missed = what == "without any of the changes"
+            if wired:
+                missed = (await test(await changed(fixed, {path: wired}))).solved
+            detail = f"still passes {what} ({path})" + ", a case the tests never try" * bool(wired and missed)
+            return Finding("weak tests" if missed else "maybe weak", detail, await sh(box, "git diff"))
 
         async def fools(what, script):
             box = await base.fork()

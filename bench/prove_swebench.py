@@ -38,7 +38,7 @@ async def one(o, task, path, pick, code):
     t = c.load(rows[task], sys.argv[2]); b = await o.create(t.image)
     f = await b.fork(); r = await f.step("git apply -", cwd="/testbed", stdin=t.fix.encode()); assert r.exit_code == 0
     before, after = [(await s.step(f"cat {path}", cwd="/testbed")).stdout for s in (b, f)]
-    text = next(x for w, x in weaken(before, after) if w.startswith(pick))
+    text = next(x for w, x, _ in weaken(before, after) if w.startswith(pick))
     v = await f.fork(); await v.step(f"cat > {path}", cwd="/testbed", stdin=text.encode())
     print("=====", task, pick)
     for name, s in (("official", f), ("altered ", v)):

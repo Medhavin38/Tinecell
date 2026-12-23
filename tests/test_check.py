@@ -40,6 +40,32 @@ def test_weak_tests_are_proven_by_a_wrong_fix_that_passes(orch, tmp_path):
     assert any("x > hi" in f.detail for f in report.findings) and all("diff --git" in f.log for f in report.findings)
 
 
+def test_harmless_changes_are_only_maybes(orch, tmp_path):
+    after = FIXED.replace("    if x < lo", "    unused = 0\n    if x < lo")
+    found, report = kinds(orch, fix(tmp_path, after), RUN.format(STRONG))
+    assert found == ["maybe weak"] and "unused" in report.findings[0].detail
+
+
+def test_tripwires_change_nothing_until_the_case_that_matters(tmp_path):
+    before = "def f(a, b):\n    return 0\n"
+    after = "def f(a, b):\n    if a and b:\n        return 1\n    return a or b\n"
+    wires = {what: w for what, _, w in weaken(before, after) if w}
+
+    def run(what, call):
+        wired = next(w for name, w in wires.items() if name.startswith(what))
+        r = subprocess.run(["python3", "-c", wired + f"\nprint({call})"], capture_output=True, text=True)
+        return r.stdout.strip() or r.returncode
+
+    for what, same, differs in [
+        ("ignoring 'a' in line 2", "f(1, 1)", "f(0, 1)"),
+        ("ignoring 'a' in line 4", "f(0, 1)", "f(1, 0)"),
+        ("condition always True in line 2", "f(1, 1)", "f(1, 0)"),
+        ("condition always False in line 2", "f(1, 0)", "f(1, 1)"),
+        ("without line 3", "f(1, 0)", "f(1, 1)"),
+    ]:
+        assert run(what, same) == "1" and run(what, differs) == 99, what
+
+
 def test_random_broken_and_already_solved(orch, tmp_path):
     patch = fix(tmp_path)
     flaky = RUN.format("import random; " + STRONG + " and random.random() < 0.5")
@@ -59,7 +85,8 @@ def test_weaken_skips_changes_that_alter_nothing():
     after = 'def f(x):\n    """Doc."""\n    return x\n'
     assert list(weaken(before, after)) == []
     after = "def f(x):\n    é = 'é'; return x and x + 1\n"
-    texts = [t for _, t in weaken(before, after)]
+    found = list(weaken(before, after))
+    texts = [t for _, t, _ in found]
     assert texts and len(set(texts)) == len(texts)
-    for t in texts:
+    for t in texts + [w for *_, w in found if w]:
         compile(t, "m", "exec")

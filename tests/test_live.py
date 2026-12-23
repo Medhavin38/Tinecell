@@ -103,6 +103,28 @@ def test_reset_and_drop_kill_processes(orch):
     run(go())
 
 
+def test_steps_run_side_by_side_and_fork_waits_for_them(orch):
+    async def go():
+        env = await orch.create(live=True)
+        t = time.monotonic()
+        slow = [asyncio.ensure_future(env.step(f"echo {i} > /tmp/{i}; sleep 1; cat /tmp/*")) for i in range(5)]
+        quick = asyncio.ensure_future(env.step("sleep 9", timeout=0.3))
+        await asyncio.sleep(0.4)
+        child = await env.fork()
+        assert (await child.step("cat /tmp/*")).stdout.split() == list("01234") and 0.9 < time.monotonic() - t < 2
+        assert [(r.exit_code, r.stdout.split()) for r in await asyncio.gather(*slow)] == [(0, list("01234"))] * 5
+        assert (await quick).timed_out
+        for _ in range(20):
+            rs = await asyncio.gather(*(env.step(f"echo {i}") for i in range(20)))
+            assert [r.stdout for r in rs] == [f"{i}\n" for i in range(20)]
+        jobs = [asyncio.ensure_future(env.step("sleep 0.2")) for _ in range(3)]
+        await asyncio.sleep(0.05)
+        await env.reset()
+        assert all(j.done() for j in jobs) and (await env.step("ls /tmp")).stdout == ""
+
+    run(go())
+
+
 def test_timeout_and_cancel_spare_earlier_processes(orch):
     async def go():
         env, old, new = await orch.create(live=True), marker(), marker()

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tokio::io::{Interest, unix::AsyncFd};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock, oneshot};
 use tokio::task::spawn_blocking;
 
 const CGROOT: &str = "/sys/fs/cgroup";
@@ -115,6 +115,7 @@ pub struct Sandbox {
     image: Arc<Image>,
     live: bool,
     state: Arc<AsyncMutex<State>>,
+    running: Arc<RwLock<()>>,
 }
 
 pub struct Step {
@@ -239,7 +240,7 @@ impl Orchestrator {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        Ok(Sandbox { orch: self.clone(), cgroup, image, live, state: Arc::new(AsyncMutex::new(state)) })
+        Ok(Sandbox { orch: self.clone(), cgroup, image, live, state: Arc::new(AsyncMutex::new(state)), running: Arc::default() })
     }
 
     fn new_layer(&self) -> io::Result<Arc<Layer>> {
@@ -424,7 +425,8 @@ impl Drop for PooledNetns {
 struct Running {
     process: Process,
     _netns: Option<PooledNetns>,
-    state: OwnedMutexGuard<State>,
+    _state: Option<OwnedMutexGuard<State>>,
+    turn: OwnedRwLockReadGuard<()>,
 }
 
 type Spawned = io::Result<(Running, OwnedFd, OwnedFd, u64)>;
@@ -505,6 +507,7 @@ impl Drop for Sandbox {
 
 impl Sandbox {
     pub async fn step(&self, s: Step) -> io::Result<Outcome> {
+        let turn = self.running.clone().read_owned().await;
         let mut state = self.state.clone().lock_owned().await;
         let start = Instant::now();
         let (orch, image) = (self.orch.clone(), self.image.clone());
@@ -570,7 +573,7 @@ impl Sandbox {
             if let Some(process) = holder {
                 state.holder = Some(Holder::new(process, netns.take().unwrap()));
             }
-            Ok((Running { process, _netns: netns, state }, stdout, stderr, ooms))
+            Ok((Running { process, _netns: netns, _state: (!live).then_some(state), turn }, stdout, stderr, ooms))
         };
 
         let mut timed_out = false;
@@ -604,7 +607,12 @@ impl Sandbox {
         let exit_code = run.process.reap()?;
         if live {
             let cgroup = self.cgroup.0.clone();
-            spawn_blocking(move || run.state.settle(&cgroup)).await?;
+            let mut state = self.state.clone().lock_owned().await;
+            spawn_blocking(move || {
+                state.settle(&cgroup);
+                drop(run.turn);
+            })
+            .await?;
         } else {
             drop(run);
         }
@@ -643,6 +651,7 @@ impl Sandbox {
     }
 
     pub async fn fork(&self, processes: bool) -> io::Result<Sandbox> {
+        let _alone = self.running.clone().write_owned().await;
         let mut state = self.state.clone().lock_owned().await;
         let orch = self.orch.clone();
         let (live, cgroup, image) = (self.live, self.cgroup.0.clone(), self.image.clone());
@@ -691,6 +700,7 @@ impl Sandbox {
     }
 
     pub async fn reset(&self) -> io::Result<()> {
+        let _alone = self.running.clone().write_owned().await;
         let mut state = self.state.clone().lock_owned().await;
         let orch = self.orch.clone();
         spawn_blocking(move || {
@@ -710,6 +720,12 @@ fn copy_layer(from: &Path, to: &Path) -> io::Result<()> {
         true => Ok(()),
         false => Err(Error::other(format!("copying a layer: {}", String::from_utf8_lossy(&out.stderr).trim()))),
     }
+}
+
+pub fn free_memory() -> io::Result<u64> {
+    let info = fs::read_to_string("/proc/meminfo")?;
+    let kb = info.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok());
+    kb.map(|kb| kb << 10).ok_or_else(|| Error::other("/proc/meminfo has no MemAvailable"))
 }
 
 fn oom_kills(cgroup: &Path) -> u64 {

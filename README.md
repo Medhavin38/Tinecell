@@ -140,6 +140,9 @@ running is still just directories. Later commands join the open namespaces. `res
 everything. A step that times out is killed along with what it started, but processes from earlier
 steps carry on.
 
+Steps started together in a live sandbox run side by side. `fork()` and `reset()` wait for running steps to
+finish. In a normal sandbox, steps run one at a time.
+
 ### Forking running programs
 
 `fork()` on a live sandbox copies its running programs too: memory, threads, child processes, open
@@ -182,7 +185,7 @@ Three choices do most of the work for speed at scale:
 | Threat | What stops it |
 |---|---|
 | Memory bomb, filling the disk, flooding stdout | cgroup `memory.max`. Layers and output live in memory, so they count too |
-| All sandboxes together exhausting the host | A ceiling on the parent cgroup, 80% of RAM by default |
+| All sandboxes together exhausting the host | A ceiling on the parent cgroup, by default 80% of the memory that is free when it starts, so other programs on the machine keep theirs |
 | Fork bomb, CPU hogging | `pids.max`, `cpu.max` |
 | Network egress | A network namespace with only loopback. Socket families are allowlisted, because vsock ignores network namespaces |
 | Root in the sandbox acting on the host | Root maps to an unprivileged host uid and has no rights over its own mount, pid or network namespace |
@@ -192,6 +195,33 @@ Three choices do most of the work for speed at scale:
 
 Sandboxes share the host kernel, as Docker containers do. That suits runaway or careless agent
 code. For code you believe is actively trying to escape, run this inside a VM.
+
+## Replaying real agent traffic
+
+Microsoft published [a sample of real GitHub Copilot agent sessions](https://github.com/Azure/AzurePublicDataset/blob/master/GitHubCopilotCodingAgentDataset2026.md)
+from June 2026 (CC-BY). `bench/replay_copilot.py` replays the busiest minute of June 1: 3,583 sessions that made
+2,065 tool calls. The timing is real. The commands are stand-ins, because the originals weren't published: reading and
+searching files, editing with a `git diff`, and running Python for as long as the real command took. It ran on the
+8-core, 7.7 GB virtual machine described below, which had about 3.4 GB free.
+
+| | Tinecell | Docker |
+|---|---|---|
+| Share of the traffic replayed | all of it | one fiftieth |
+| Sandboxes open at the start | 3,553 | 72 |
+| Time to open them | 4.1 s | 24.2 s |
+| Memory while idle | 205 MB (0.06 MB each) | 815 MB (11 MB each) |
+| Delay added to a tool call, median (p99) | about 7 ms (under 40 ms) | 49 ms |
+| Failed calls | 0 | 0 |
+
+Docker was run at a fiftieth because all 3,553 containers would need about 40 GB at that rate. Its 45 calls are too few
+for a p99. At twice the traffic, 5 of 6 Tinecell runs finished with no failures. The other never finished, most
+likely because the machine ran out of memory. At four times the traffic it did run out.
+
+15% of the day's tool calls started while another in the same session was still running.
+
+```bash
+./run.sh python bench/replay_copilot.py bench/copilot_minute.json.gz tinecell 1
+```
 
 ## Sandbox speed
 

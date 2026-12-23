@@ -65,6 +65,17 @@ def test_fork_bomb(orch):
     asyncio.run(asyncio.wait_for(go(), 50))
 
 
+def test_default_ceiling_leaves_memory_for_other_programs():
+    def ceilings():
+        return {p: open(p).read().strip() for p in glob.glob("/sys/fs/cgroup/tinecell*/memory.max")}
+
+    before = ceilings()
+    free = next(int(l.split()[1]) for l in open("/proc/meminfo") if l.startswith("MemAvailable")) << 10
+    with Orchestrator("/images/base"):
+        new = [int(v) for p, v in ceilings().items() if p not in before]
+    assert len(new) == 1 and 0.7 * free < new[0] < 0.9 * free
+
+
 def test_total_memory_ceiling_protects_the_host():
     with Orchestrator("/images/base", memory_mb=4096, total_memory_mb=64) as o:
         r = sh(o, PY.format("x = bytearray(1 << 28)"), timeout=30)

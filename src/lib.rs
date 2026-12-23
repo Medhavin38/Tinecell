@@ -47,7 +47,7 @@ impl Orchestrator {
         }
         let total_memory = match total_memory_mb {
             Some(mb) => mb << 20,
-            None => unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES) * libc::sysconf(libc::_SC_PAGESIZE)) as u64 / 5 * 4 },
+            None => sandbox::free_memory()? / 5 * 4,
         };
         let limits = sandbox::Limits { memory: memory_mb << 20, cpus, pids, total_memory };
         let image = parse_image(image)?;

@@ -205,10 +205,10 @@ async def live(b, _):
     for _ in range(50):
         for env, name in ((idle, "fork_live_idle"), (busy, "fork_live_busy")):
             await b.step(env, "touch /again")
-            await timed(t[name], b.fork(env))
+            await timed(t[name], env.fork(processes=False))
     assert await b.step(busy, BIG) == 0
     for _ in range(10):
-        await timed(t["fork_live_busy_100mb"], b.fork(busy))
+        await timed(t["fork_live_busy_100mb"], busy.fork(processes=False))
     for _ in range(50):
         await timed(t["reset_live_busy"], b.reset(busy))
         await b.step(busy, "sleep 1000 &")
@@ -219,6 +219,30 @@ async def live(b, _):
     await asyncio.sleep(1)
     used = before - available_mb()
     return {**{k: summary(v) for k, v in t.items()}, "kb_each_with_a_process": round(used * 1024 / len(envs))}
+
+
+async def procs(b, _):
+    programs = {
+        "sleep": "sleep 1000",
+        "python": "python3 -c 'import json, http.server, asyncio, time; time.sleep(1000)'",
+        "python_4_threads": "python3 -c 'import threading, time; [threading.Thread(target=time.sleep, args=(1000,)).start() for _ in range(3)]; time.sleep(1000)'",
+        "python_100mb": "python3 -c 'import os, time; x = os.urandom(100 << 20); time.sleep(1000)'",
+    }
+    out = {}
+    for name, program in programs.items():
+        env, t = await b.orch.create(live=True), []
+        await b.step(env, f"{program} >/dev/null 2>&1 & sleep 1.5")
+        for _ in range(30 if "100mb" in name else 100):
+            await timed(t, env.fork())
+        out[name] = summary(t)
+        if name == "python":
+            await asyncio.sleep(1)
+            before, start = available_mb(), time.perf_counter()
+            kids = [await env.fork() for _ in range(200)]
+            out["python_200_copies"] = {"seconds": round(time.perf_counter() - start, 2), "mb_each": round((before - available_mb()) / len(kids), 1)}
+            del kids
+            await asyncio.sleep(1)
+    return out
 
 
 async def image(b, _):

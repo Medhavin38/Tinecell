@@ -121,7 +121,7 @@ def test_fork_while_running(orch):
         look = "ls -d /etc/hostname /usr/share/doc 2>&1 | grep -c 'No such'; ls /etc/apt; ls /usr/share/moved | wc -l; stat -c %h /h1; cat /srv/index.html"
         expected = (await a.step(look)).stdout
         assert expected.startswith("2\nonly\n") and expected.endswith("\n2\nv1\n"), expected
-        b = await a.fork()
+        b = await a.fork(processes=False)
         assert (await b.step(look)).stdout == expected
         assert (await b.step(GET)).exit_code != 0
         await b.step("echo b > /srv/index.html")

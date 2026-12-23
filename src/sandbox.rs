@@ -1,3 +1,4 @@
+use crate::procs;
 use crate::spawn::{self, HOST_ID, Process};
 use libc::*;
 use std::collections::{BTreeMap, HashMap};
@@ -396,6 +397,13 @@ fn read_capped(fd: OwnedFd, cap: usize) -> io::Result<(Vec<u8>, bool)> {
 
 struct PooledNetns(Option<OwnedFd>, Arc<Orchestrator>);
 
+impl PooledNetns {
+    fn take(orch: &Arc<Orchestrator>) -> io::Result<Self> {
+        let idle = orch.netns.lock().unwrap().pop();
+        Ok(Self(Some(idle.map_or_else(spawn::new_netns, Ok)?), orch.clone()))
+    }
+}
+
 impl Drop for PooledNetns {
     fn drop(&mut self) {
         self.1.netns.lock().unwrap().extend(self.0.take());
@@ -451,6 +459,12 @@ impl Drop for Frozen {
 }
 
 impl State {
+    fn overlay(&self) -> io::Result<CString> {
+        let lowers: Vec<_> = self.lowers.iter().map(|l| l.name.as_str()).collect();
+        let upper = self.upper.name.strip_suffix("/u").unwrap();
+        cstr(format!("index=off,metacopy=off,redirect_dir=on,upperdir={upper}/u,workdir={upper}/w,lowerdir={}", lowers.join(":")))
+    }
+
     fn settle(&mut self, cgroup: &Path) {
         if let Some(h) = &self.holder {
             let alone = fs::read_to_string(cgroup.join("pids.current")).is_ok_and(|n| n.trim() == "1");
@@ -491,9 +505,7 @@ impl Sandbox {
                 }
                 None => None,
             };
-            let lowers: Vec<_> = state.lowers.iter().map(|l| l.name.as_str()).collect();
-            let upper = state.upper.name.strip_suffix("/u").unwrap();
-            let overlay = cstr(format!("index=off,metacopy=off,redirect_dir=on,upperdir={upper}/u,workdir={upper}/w,lowerdir={}", lowers.join(":")))?;
+            let overlay = state.overlay()?;
             let mut env = BTreeMap::from([
                 ("PATH".into(), "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()),
                 ("HOME".into(), "/root".into()),
@@ -509,8 +521,7 @@ impl Sandbox {
             }
             let mut netns = None;
             if state.holder.is_none() {
-                let idle = orch.netns.lock().unwrap().pop();
-                netns = Some(PooledNetns(Some(idle.map_or_else(spawn::new_netns, Ok)?), orch.clone()));
+                netns = Some(PooledNetns::take(&orch)?);
             }
             let mut command = spawn::Command {
                 state_dir: &orch.dir_c,
@@ -590,23 +601,67 @@ impl Sandbox {
         })
     }
 
-    pub async fn fork(&self) -> io::Result<Sandbox> {
+    fn start_holder(&self) -> io::Result<Holder> {
+        let cgroup: OwnedFd = File::options().read(true).custom_flags(O_DIRECTORY).open(&self.cgroup.0)?.into();
+        let netns = PooledNetns::take(&self.orch)?;
+        let process = spawn::spawn(&spawn::Command {
+            state_dir: &self.orch.dir_c,
+            overlay: &self.state.try_lock().unwrap().overlay()?,
+            cwd: c"/",
+            cmd: None,
+            join: None,
+            env: &[],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            cgroup: &cgroup,
+            userns: &self.orch.userns,
+            netns: netns.0.as_ref().unwrap(),
+            filter: &self.orch.filter,
+        })?;
+        Ok(Holder { process, _netns: netns })
+    }
+
+    pub async fn fork(&self, processes: bool) -> io::Result<Sandbox> {
         let mut state = self.state.clone().lock_owned().await;
         let orch = self.orch.clone();
         let (live, cgroup, image) = (self.live, self.cgroup.0.clone(), self.image.clone());
         spawn_blocking(move || {
             state.settle(&cgroup);
-            if fs::read_dir(orch.dir.join(&state.upper.name))?.next().is_some() {
-                if state.lowers.len() >= MAX_LAYERS {
-                    return Err(Error::other(format!("sandbox is {MAX_LAYERS} layers deep, the limit; start from a fresh one")));
+            let written = fs::read_dir(orch.dir.join(&state.upper.name))?.next().is_some();
+            if written && state.lowers.len() >= MAX_LAYERS {
+                return Err(Error::other(format!("sandbox is {MAX_LAYERS} layers deep, the limit; start from a fresh one")));
+            }
+            if let Some(holder) = &state.holder {
+                let mut frozen = Some(Frozen::new(&cgroup)?);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while processes && procs::is_starting_a_child(&cgroup)? && Instant::now() < deadline {
+                    drop(frozen.take());
+                    std::thread::sleep(Duration::from_millis(1));
+                    frozen = Some(Frozen::new(&cgroup)?);
                 }
+                let mut lowers = state.lowers.clone();
+                if written {
+                    let copy = orch.new_layer()?;
+                    copy_layer(&orch.dir.join(&state.upper.name), &orch.dir.join(&copy.name))?;
+                    lowers.insert(0, copy);
+                }
+                let child = orch.sandbox(lowers, image, live)?;
+                if processes {
+                    let started = child.start_holder()?;
+                    let target = procs::Target { cgroup: &child.cgroup.0, holder: &started.process, userns: &orch.userns, filter: &orch.filter };
+                    context("this sandbox has running programs that can't be forked; fork(processes=False) copies only the files", spawn::isolated(|| {
+                        let mut running = procs::Running::seize(&cgroup, &holder.process)?;
+                        frozen = None;
+                        running.capture()?;
+                        running.copy_to(&holder.process, &target)
+                    }))?;
+                    child.state.try_lock().unwrap().holder = Some(started);
+                }
+                return Ok(child);
+            }
+            if written {
                 let fresh = orch.new_layer()?;
-                if state.holder.is_some() {
-                    let _frozen = Frozen::new(&cgroup)?;
-                    copy_layer(&orch.dir.join(&state.upper.name), &orch.dir.join(&fresh.name))?;
-                    let lowers = [fresh].into_iter().chain(state.lowers.iter().cloned()).collect();
-                    return orch.sandbox(lowers, image, live);
-                }
                 let frozen = std::mem::replace(&mut state.upper, fresh);
                 state.lowers.insert(0, frozen);
             }

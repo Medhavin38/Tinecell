@@ -1,6 +1,7 @@
 use libc::*;
 use std::ffi::{CStr, CString};
 use std::io;
+use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::{null, null_mut};
 
@@ -24,7 +25,7 @@ pub struct Command<'a> {
 
 pub struct Process {
     pub pidfd: OwnedFd,
-    pid: pid_t,
+    pub pid: pid_t,
     is_init: bool,
     reaped: bool,
 }
@@ -134,7 +135,7 @@ pub fn spawn(c: &Command) -> io::Result<Process> {
         let (mut all, mut old): (sigset_t, sigset_t) = std::mem::zeroed();
         sigfillset(&mut all);
         pthread_sigmask(SIG_SETMASK, &all, &mut old);
-        let ret = clone3(&args, child, &mut ctx);
+        let ret = clone3(&args, child, (&raw mut ctx).cast());
         pthread_sigmask(SIG_SETMASK, &old, null_mut());
         ret
     };
@@ -151,7 +152,7 @@ pub fn spawn(c: &Command) -> io::Result<Process> {
     Ok(p)
 }
 
-unsafe fn clone3(args: &clone_args, f: unsafe extern "C" fn(*mut Ctx) -> !, ctx: *mut Ctx) -> c_long {
+unsafe fn clone3(args: &clone_args, f: unsafe extern "C" fn(*mut c_void) -> !, ctx: *mut c_void) -> c_long {
     let ret: c_long;
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -205,65 +206,61 @@ pub fn new_netns() -> io::Result<OwnedFd> {
         .map_err(|e| io::Error::new(e.kind(), format!("creating a network namespace: {e}")))
 }
 
-unsafe extern "C" fn child(ctx: *mut Ctx) -> ! {
-    unsafe {
-        let c = &mut *ctx;
-        macro_rules! check {
-            ($stage:literal, $call:expr) => {
-                if $call as c_long == -1 {
-                    c.errno = *__errno_location();
-                    c.failed = Some($stage);
-                    _exit(127);
-                }
-            };
+macro_rules! check {
+    ($c:ident, $stage:literal, $call:expr) => {
+        if $call as c_long == -1 {
+            $c.errno = *__errno_location();
+            $c.failed = Some($stage);
+            return;
         }
+    };
+}
+
+unsafe extern "C" fn child(ctx: *mut c_void) -> ! {
+    unsafe {
+        run_child(&mut *ctx.cast());
+        _exit(127)
+    }
+}
+
+unsafe fn run_child(c: &mut Ctx) {
+    unsafe {
         let none = null::<c_char>();
         let (dot, nil) = (c".".as_ptr(), null::<c_void>());
 
-        check!("setsid", setsid());
+        check!(c, "setsid", setsid());
         if c.join >= 0 {
-            check!("join namespaces", setns(c.join, NEW_NAMESPACES | CLONE_NEWNET));
+            check!(c, "join namespaces", setns(c.join, NEW_NAMESPACES | CLONE_NEWNET));
         } else {
-            check!("private mounts", mount(none, c"/".as_ptr(), none, MS_REC | MS_PRIVATE, nil));
-            check!("state dir", chdir(c.state_dir));
-            check!("overlay", mount(c"overlay".as_ptr(), c"m".as_ptr(), c"overlay".as_ptr(), MS_NOSUID | MS_NODEV, c.overlay.cast()));
-            check!("dev", mount(c"dev".as_ptr(), c"m/dev".as_ptr(), none, MS_BIND, nil));
-            check!("dev read-only", mount(none, c"m/dev".as_ptr(), none, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NOEXEC, nil));
-            check!("proc", mount(c"proc".as_ptr(), c"m/proc".as_ptr(), c"proc".as_ptr(), MS_NOSUID | MS_NODEV | MS_NOEXEC, nil));
+            check!(c, "private mounts", mount(none, c"/".as_ptr(), none, MS_REC | MS_PRIVATE, nil));
+            check!(c, "state dir", chdir(c.state_dir));
+            check!(c, "overlay", mount(c"overlay".as_ptr(), c"m".as_ptr(), c"overlay".as_ptr(), MS_NOSUID | MS_NODEV, c.overlay.cast()));
+            check!(c, "dev", mount(c"dev".as_ptr(), c"m/dev".as_ptr(), none, MS_BIND, nil));
+            check!(c, "dev read-only", mount(none, c"m/dev".as_ptr(), none, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NOEXEC, nil));
+            check!(c, "proc", mount(c"proc".as_ptr(), c"m/proc".as_ptr(), c"proc".as_ptr(), MS_NOSUID | MS_NODEV | MS_NOEXEC, nil));
 
-            check!("network namespace", setns(c.netns, CLONE_NEWNET));
-            check!("hostname", sethostname(c"sandbox".as_ptr(), 7));
+            check!(c, "network namespace", setns(c.netns, CLONE_NEWNET));
+            check!(c, "hostname", sethostname(c"sandbox".as_ptr(), 7));
 
-            check!("new root", chdir(c"m".as_ptr()));
-            check!("pivot_root", syscall(SYS_pivot_root, dot, dot));
-            check!("detach host", umount2(dot, MNT_DETACH));
+            check!(c, "new root", chdir(c"m".as_ptr()));
+            check!(c, "pivot_root", syscall(SYS_pivot_root, dot, dot));
+            check!(c, "detach host", umount2(dot, MNT_DETACH));
         }
-        check!("root dir", chdir(c"/".as_ptr()));
+        check!(c, "root dir", chdir(c"/".as_ptr()));
 
         for (to, mut from) in c.stdio.into_iter().enumerate() {
             if from < 0 {
                 from = open(c"/dev/null".as_ptr(), O_RDWR | O_CLOEXEC);
-                check!("/dev/null", from);
+                check!(c, "/dev/null", from);
             }
-            check!("stdio", dup2(from, to as c_int));
+            check!(c, "stdio", dup2(from, to as c_int));
         }
 
-        check!("user namespace", setns(c.userns, CLONE_NEWUSER));
-        for cap in 0..64 {
-            if KEEP_CAPS & (1 << cap) == 0 && prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) == -1 && *__errno_location() != EINVAL {
-                check!("drop capabilities", -1);
-            }
+        drop_privileges(c);
+        if c.failed.is_some() {
+            return;
         }
-        check!("setgroups", syscall(SYS_setgroups, 0, nil));
-        check!("setgid", syscall(SYS_setresgid, 0, 0, 0));
-        check!("setuid", syscall(SYS_setresuid, 0, 0, 0));
-        check!("cwd", chdir(c.cwd));
-
-        umask(0o022);
-        let nofile = rlimit { rlim_cur: 1024, rlim_max: 65536 };
-        check!("nofile limit", setrlimit(RLIMIT_NOFILE, &nofile));
-        check!("core limit", setrlimit(RLIMIT_CORE, &rlimit { rlim_cur: 0, rlim_max: 0 }));
-        signal(SIGPIPE, SIG_DFL);
+        check!(c, "cwd", chdir(c.cwd));
         if c.is_holder {
             signal(SIGCHLD, SIG_IGN);
         }
@@ -271,13 +268,298 @@ unsafe extern "C" fn child(ctx: *mut Ctx) -> ! {
         sigemptyset(&mut empty);
         sigprocmask(SIG_SETMASK, &empty, null_mut());
 
-        check!("close fds", syscall(SYS_close_range, 3, u32::MAX, 0));
-        check!("no_new_privs", prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
-        check!("seccomp", syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &c.filter));
+        check!(c, "close fds", syscall(SYS_close_range, 3, u32::MAX, 0));
+        lock_down(c);
+        if c.failed.is_some() {
+            return;
+        }
         execve((*c.argv).cast(), c.argv, c.envp);
-        check!("exec of /bin/sh, or /bin/sleep for a live sandbox", -1);
+        check!(c, "exec of /bin/sh, or /bin/sleep for a live sandbox", -1);
+    }
+}
+
+unsafe fn drop_privileges(c: &mut Ctx) {
+    unsafe {
+        check!(c, "user namespace", setns(c.userns, CLONE_NEWUSER));
+        for cap in 0..64 {
+            if KEEP_CAPS & (1 << cap) == 0 && prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) == -1 && *__errno_location() != EINVAL {
+                check!(c, "drop capabilities", -1);
+            }
+        }
+        check!(c, "setgroups", syscall(SYS_setgroups, 0, null::<c_void>()));
+        check!(c, "setgid", syscall(SYS_setresgid, 0, 0, 0));
+        check!(c, "setuid", syscall(SYS_setresuid, 0, 0, 0));
+
+        umask(0o022);
+        let nofile = rlimit { rlim_cur: 1024, rlim_max: 65536 };
+        check!(c, "nofile limit", setrlimit(RLIMIT_NOFILE, &nofile));
+        check!(c, "core limit", setrlimit(RLIMIT_CORE, &rlimit { rlim_cur: 0, rlim_max: 0 }));
+        for sig in [SIGPIPE, SIGXFSZ] {
+            signal(sig, SIG_DFL);
+        }
+    }
+}
+
+unsafe fn lock_down(c: &mut Ctx) {
+    unsafe {
+        check!(c, "no_new_privs", prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
+        check!(c, "seccomp", syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &c.filter));
+    }
+}
+
+pub struct Node {
+    pub pid: pid_t,
+    pub leads_session: bool,
+    pub exited: Option<c_int>,
+    pub exe: CString,
+    pub kids: Vec<Node>,
+}
+
+struct Seed {
+    pid: pid_t,
+    leads_session: bool,
+    exited: Option<c_int>,
+    args: clone_args,
+    _stack: Vec<u128>,
+    kids: Vec<Seed>,
+    gate: RawFd,
+    ready: RawFd,
+    inherit: (RawFd, usize),
+    argv: [*const c_char; 2],
+    _exe: CString,
+    ctx: Ctx,
+}
+
+pub struct Forest(ManuallyDrop<Vec<Vec<Seed>>>);
+
+pub struct Soil<'a> {
+    pub join: &'a Process,
+    pub cgroup: &'a OwnedFd,
+    pub userns: &'a OwnedFd,
+    pub filter: &'a [sock_filter],
+    pub gate: RawFd,
+    pub ready: RawFd,
+    pub inherit: (RawFd, usize),
+}
+
+const SEED_STACK: usize = 32 * 1024;
+
+fn seed(n: Node, soil: &Soil) -> Seed {
+    let mut stack = Vec::<u128>::with_capacity(SEED_STACK / 16);
+    let mut args: clone_args = unsafe { std::mem::zeroed() };
+    args.flags = CLONE_VM as u64 | CLONE_CLEAR_SIGHAND;
+    args.exit_signal = SIGCHLD as u64;
+    args.stack = stack.as_mut_ptr() as u64;
+    args.stack_size = SEED_STACK as u64;
+    args.set_tid_size = 1;
+    Seed {
+        pid: n.pid,
+        leads_session: n.leads_session,
+        exited: n.exited,
+        args,
+        _stack: stack,
+        kids: n.kids.into_iter().map(|k| seed(k, soil)).collect(),
+        gate: soil.gate,
+        ready: soil.ready,
+        inherit: soil.inherit,
+        argv: [n.exe.as_ptr(), null()],
+        _exe: n.exe,
+        ctx: Ctx {
+            state_dir: null(),
+            overlay: null(),
+            cwd: null(),
+            argv: null(),
+            envp: null(),
+            stdio: [-1; 3],
+            userns: soil.userns.as_raw_fd(),
+            netns: -1,
+            join: soil.join.pidfd.as_raw_fd(),
+            is_holder: false,
+            filter: sock_fprog { len: soil.filter.len() as u16, filter: soil.filter.as_ptr() as *mut _ },
+            failed: None,
+            errno: 0,
+        },
+    }
+}
+
+struct Session(*mut Seed, usize, c_int);
+
+unsafe extern "C" fn session(s: *mut c_void) -> ! {
+    unsafe {
+        let s = &mut *s.cast::<Session>();
+        setsid();
+        s.2 = plant(s.0, s.1);
+        _exit(0)
+    }
+}
+
+unsafe fn plant(seeds: *mut Seed, n: usize) -> c_int {
+    for i in 0..n {
+        unsafe {
+            let s = seeds.add(i);
+            (*s).args.set_tid = &raw const (*s).pid as u64;
+            let ret = clone3(&(*s).args, sprout, s.cast());
+            if ret < 0 {
+                return -ret as c_int;
+            }
+        }
+    }
+    0
+}
+
+unsafe extern "C" fn sprout(s: *mut c_void) -> ! {
+    unsafe {
+        let s = &mut *s.cast::<Seed>();
+        if s.leads_session {
+            setsid();
+        }
+        s.ctx.errno = plant(s.kids.as_mut_ptr(), s.kids.len());
+        if s.ctx.errno != 0 {
+            s.ctx.failed = Some("recreating a child process");
+        } else if s.exited.is_none() {
+            enter(s);
+        }
+        write(s.ready, c"".as_ptr().cast(), 1);
+        if s.ctx.failed.is_some() {
+            _exit(127);
+        }
+        if let Some(status) = s.exited {
+            if status & 0x7f != 0 {
+                kill(getpid(), status & 0x7f);
+            }
+            _exit(status >> 8);
+        }
+        let mut go = 0u8;
+        while read(s.gate, (&raw mut go).cast(), 1) != 1 {}
+        lock_down(&mut s.ctx);
+        if s.ctx.failed.is_none() {
+            execve(s.argv[0], s.argv.as_ptr(), &null());
+        }
         _exit(127)
     }
+}
+
+unsafe fn enter(s: &mut Seed) {
+    unsafe {
+        let c = &mut s.ctx;
+        check!(c, "join namespaces", setns(c.join, NEW_NAMESPACES | CLONE_NEWNET));
+        check!(c, "root dir", chdir(c"/".as_ptr()));
+        drop_privileges(c);
+        if c.failed.is_some() {
+            return;
+        }
+        check!(c, "close fds", syscall(SYS_close_range, 0, u32::MAX, CLOSE_RANGE_CLOEXEC));
+        for fd in s.inherit.0..s.inherit.0 + s.inherit.1 as RawFd {
+            check!(c, "keep fds", fcntl(fd, F_SETFD, 0));
+        }
+        let mut empty: sigset_t = std::mem::zeroed();
+        sigemptyset(&mut empty);
+        sigprocmask(SIG_SETMASK, &empty, null_mut());
+    }
+}
+
+impl Forest {
+    pub fn plant(sessions: Vec<(pid_t, Vec<Node>)>, soil: &Soil) -> io::Result<Self> {
+        let mut kept = vec![];
+        let mut result = Ok(());
+        for (sid, nodes) in sessions {
+            let mut seeds: Vec<_> = nodes.into_iter().map(|n| seed(n, soil)).collect();
+            let mut s = Session(seeds.as_mut_ptr(), seeds.len(), 0);
+            kept.push(seeds);
+            if result.is_ok() {
+                result = vfork(session, (&raw mut s).cast(), Some((soil.cgroup.as_raw_fd(), sid)));
+                if s.2 != 0 {
+                    result = Err(io::Error::from_raw_os_error(s.2));
+                }
+            }
+        }
+        let forest = Self(ManuallyDrop::new(kept));
+        result.map(|_| forest)
+    }
+
+    pub fn check(&self) -> io::Result<()> {
+        fn visit(s: &[Seed]) -> io::Result<()> {
+            for s in s {
+                if let Some(stage) = s.ctx.failed {
+                    return Err(io::Error::other(format!("{stage}: {}", io::Error::from_raw_os_error(s.ctx.errno))));
+                }
+                visit(&s.kids)?;
+            }
+            Ok(())
+        }
+        self.0.iter().try_for_each(|s| visit(s))
+    }
+
+    pub fn release(mut self) {
+        unsafe { ManuallyDrop::drop(&mut self.0) };
+    }
+}
+
+fn vfork(f: unsafe extern "C" fn(*mut c_void) -> !, arg: *mut c_void, place: Option<(RawFd, pid_t)>) -> io::Result<()> {
+    const STACK: usize = 1 << 20;
+    let mut stack = Vec::<u128>::with_capacity(STACK / 16);
+    let mut args: clone_args = unsafe { std::mem::zeroed() };
+    args.flags = (CLONE_VM | CLONE_VFORK) as u64 | CLONE_CLEAR_SIGHAND;
+    args.stack = stack.as_mut_ptr() as u64;
+    args.stack_size = STACK as u64;
+    let tid = place.map_or(0, |p| p.1);
+    if let Some((cgroup, _)) = place {
+        args.flags |= CLONE_INTO_CGROUP;
+        args.cgroup = cgroup as u64;
+        if tid != 0 {
+            args.set_tid = &raw const tid as u64;
+            args.set_tid_size = 1;
+        }
+    }
+    unsafe {
+        let (mut all, mut old): (sigset_t, sigset_t) = std::mem::zeroed();
+        sigfillset(&mut all);
+        pthread_sigmask(SIG_SETMASK, &all, &mut old);
+        let pid = clone3(&args, f, arg) as pid_t;
+        pthread_sigmask(SIG_SETMASK, &old, null_mut());
+        if pid < 0 {
+            return Err(io::Error::from_raw_os_error(-pid));
+        }
+        let mut status = 0;
+        while waitpid(pid, &mut status, __WALL) == -1 && *__errno_location() == EINTR {}
+        match WIFEXITED(status) && WEXITSTATUS(status) == 0 {
+            true => Ok(()),
+            false => Err(io::Error::other(format!("a helper process died (status {status:#x})"))),
+        }
+    }
+}
+
+pub fn isolated<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    struct Job<F, T>(Option<F>, Option<std::thread::Result<io::Result<T>>>);
+    unsafe extern "C" fn run<F: FnOnce() -> io::Result<T>, T>(job: *mut c_void) -> ! {
+        unsafe {
+            let job = &mut *job.cast::<Job<F, T>>();
+            let f = job.0.take().unwrap();
+            job.1 = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+            _exit(0)
+        }
+    }
+    fn entry<F: FnOnce() -> io::Result<T>, T>(_: &F) -> unsafe extern "C" fn(*mut c_void) -> ! {
+        run::<F, T>
+    }
+    let entry = entry(&f);
+    let mut job = Job(Some(f), None);
+    vfork(entry, (&raw mut job).cast(), None)?;
+    job.1.unwrap().unwrap_or_else(|_| Err(io::Error::other("internal error while copying processes")))
+}
+
+pub fn set_last_pid(sysctl: &OwnedFd, cgroup: &OwnedFd, pid: pid_t) -> io::Result<()> {
+    struct Arg(RawFd, [u8; 12], usize);
+    unsafe extern "C" fn run(a: *mut c_void) -> ! {
+        unsafe {
+            let a = &*a.cast::<Arg>();
+            _exit((pwrite(a.0, a.1.as_ptr().cast(), a.2, 0) != a.2 as isize) as c_int)
+        }
+    }
+    let text = pid.to_string();
+    let mut arg = Arg(sysctl.as_raw_fd(), [0; 12], text.len());
+    arg.1[..text.len()].copy_from_slice(text.as_bytes());
+    vfork(run, (&raw mut arg).cast(), Some((cgroup.as_raw_fd(), 0)))
 }
 
 const KEEP_CAPS: u64 = {

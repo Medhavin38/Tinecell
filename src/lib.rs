@@ -2,7 +2,10 @@
 compile_error!("tinecell runs on x86_64 and aarch64 Linux. On other machines use ./run.sh");
 
 mod sandbox;
+mod files;
+mod procs;
 mod spawn;
+mod tracee;
 
 use pyo3::exceptions::{PyBufferError, PyValueError};
 use pyo3::prelude::*;
@@ -107,9 +110,10 @@ impl Sandbox {
         })
     }
 
-    fn fork<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (*, processes=true))]
+    fn fork<'py>(&self, py: Python<'py>, processes: bool) -> PyResult<Bound<'py, PyAny>> {
         let sb = self.0.clone();
-        future_into_py(py, async move { Ok(Sandbox(Arc::new(sb.fork().await?))) })
+        future_into_py(py, async move { Ok(Sandbox(Arc::new(sb.fork(processes).await?))) })
     }
 
     fn reset<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

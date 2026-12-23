@@ -150,10 +150,10 @@ def test_layers_are_shared_and_cached(orch, registry, store, base, image):
     third = tinecell.pull(second.ref, store=store, refresh=True)
 
     async def go():
-        mounts = open("/proc/mounts").read().count("/run/tinecell")
+        mounts = open("/proc/mounts").read().count(f"/run/tinecell/tinecell-{os.getpid()}-")
         for img, name in ((second, "only2"), (third, "only3"), (image, "app")):
             assert (await (await orch.create(img)).step(f"ls -d /only* /app 2>/dev/null")).stdout == f"/{name}\n"
-        assert open("/proc/mounts").read().count("/run/tinecell") <= mounts + 1
+        assert open("/proc/mounts").read().count(f"/run/tinecell/tinecell-{os.getpid()}-") <= mounts + 1
 
     run(go())
 

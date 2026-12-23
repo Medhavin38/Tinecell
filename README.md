@@ -210,7 +210,7 @@ searching files, editing with a `git diff`, and running Python for as long as th
 | Sandboxes open at the start | 3,553 | 72 |
 | Time to open them | 4.1 s | 24.2 s |
 | Memory while idle | 205 MB (0.06 MB each) | 815 MB (11 MB each) |
-| Delay added to a tool call, median (p99) | about 7 ms (under 40 ms) | 49 ms |
+| Time per tool call, leaving out the replayed run time, median (p99) | about 7 ms (under 40 ms) | 49 ms |
 | Failed calls | 0 | 0 |
 
 Docker was run at a fiftieth because all 3,553 containers would need about 40 GB at that rate. Its 45 calls are too few
